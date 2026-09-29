@@ -36,7 +36,62 @@ public:
         static std::atomic<size_t> id{1};
         return id.fetch_add(1, std::memory_order_relaxed);
     }
+
+    void StrictCompletion(UC::Status backendResult)
+    {
+        using namespace UC::CacheStore;
+        UC::Test::Detail::MockStore backend;
+        EXPECT_CALL(backend, Dump).WillOnce(testing::Invoke(NextId));
+        std::promise<void> entered;
+        auto enteredFuture = entered.get_future();
+        std::promise<void> release;
+        auto released = release.get_future();
+        EXPECT_CALL(backend, Wait).WillOnce(testing::Invoke([&]() {
+            entered.set_value();
+            released.wait();
+            return backendResult;
+        }));
+        UC::HashSet<UC::Detail::TaskHandle> failureSet;
+        Config config;
+        config.storeBackend = &backend;
+        config.waitBackend = true;
+        config.tensorSizes = {32768};
+        config.shardSize = config.blockSize = 32768;
+        config.deviceId = 0;
+        config.bufferCapacity = config.shardSize * 1024;
+        config.loadExclusiveBufferNumber = 4;
+        config.uniqueId = rd.RandomString(10);
+        config.shareBufferEnable = false;
+        TransBuffer buffer;
+        DumpQueue queue;
+        ASSERT_EQ(buffer.Setup(config), UC::Status::OK());
+        ASSERT_EQ(queue.Setup(config, &failureSet, &buffer), UC::Status::OK());
+        auto id = UC::Test::Detail::TypesHelper::MakeBlockId("a1b2c3d4e5f6789012345678901234ab");
+        UC::Test::Detail::DataGenerator data{1, config.blockSize};
+        data.Generate();
+        UC::Detail::TaskDesc desc{{id, 0, {data.Buffer()}}};
+        auto task = std::make_shared<TransTask>(TransTask::Type::DUMP, desc);
+        auto waiter = std::make_shared<UC::Latch>();
+        queue.Submit(task, waiter);
+        const auto reached = enteredFuture.wait_for(std::chrono::seconds(2));
+        const auto premature = waiter->Check();
+        release.set_value();
+        ASSERT_EQ(reached, std::future_status::ready);
+        EXPECT_FALSE(premature);
+        ASSERT_TRUE(waiter->WaitForDuration(2000));
+        EXPECT_EQ(failureSet.Contains(task->id), backendResult.Failure());
+    }
 };
+
+TEST_F(UCCacheDumpQueueTest, StrictWaitIncludesBackendCompletion)
+{
+    StrictCompletion(UC::Status::OK());
+}
+
+TEST_F(UCCacheDumpQueueTest, StrictWaitPropagatesBackendFailure)
+{
+    StrictCompletion(UC::Status::Error());
+}
 
 TEST_F(UCCacheDumpQueueTest, DumpOneBlock)
 {

@@ -39,6 +39,7 @@ Status DumpQueue::Setup(const Config& config, TaskIdSet* failureSet, TransBuffer
     failureSet_ = failureSet;
     buffer_ = buffer;
     backend_ = config.storeBackend;
+    waitBackend_ = config.waitBackend;
     deviceId_ = config.deviceId;
     tensorSizes_ = config.tensorSizes;
     streamNumber_ = config.streamNumber;
@@ -132,6 +133,11 @@ Status DumpQueue::DumpOneTask(CopyStream& stream, TaskPtr task)
     if (!res) [[unlikely]] {
         UC_ERROR("Failed({}) to submit dump task({}) to backend.", res.Error(), task->id);
         return res.Error();
+    }
+    if (waitBackend_) {
+        // Keep host buffers owned and propagate the file write result. Serial
+        // dispatch also preserves layer write order before the final commit.
+        return backend_->Wait(res.Value());
     }
     dumpCtx.backendTaskHandle = res.Value();
     dumping_.Push(std::move(dumpCtx));

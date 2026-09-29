@@ -46,6 +46,7 @@ struct Config {
     size_t timeoutMs{30000};
     size_t streamNumber{4};
     bool cacheLoadBackendOnly{false};
+    bool waitBackend{false};
 };
 
 }  // namespace UC::CacheStore

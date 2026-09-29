@@ -55,7 +55,7 @@ public:
         ShowConfig(config);
         return Status::OK();
     }
-    std::string Readme() const override { return "CacheStore"; }
+    std::string Readme() const override { return "CacheStore;wait_backend_v1"; }
     Expected<std::vector<uint8_t>> Lookup(const Detail::BlockId* blocks, size_t num) override
     {
         auto res = bufferMgr_.Lookup(blocks, num);
@@ -107,6 +107,7 @@ private:
         config.Get("store_backend", param.storeBackend);
         config.Get("unique_id", param.uniqueId);
         config.Get("cache_load_backend_only", param.cacheLoadBackendOnly);
+        config.Get("cache_wait_backend", param.waitBackend);
         config.GetNumber("device_id", param.deviceId);
         size_t tensorSize = 0;
         config.GetNumber("tensor_size", tensorSize);
@@ -210,3 +211,4 @@ private:
 }  // namespace UC::CacheStore
 
 extern "C" UC::StoreV1* MakeCacheStore() { return new UC::CacheStore::CacheStore(); }
+extern "C" int UcmCacheBackendCompletionVersion() { return 1; }
