@@ -1,0 +1,21 @@
+ucm_connectors:
+  - ucm_connector_name: UcmPipelineStore
+    ucm_connector_config:
+      store_pipeline: Cache|Posix
+      storage_backends: __CACHE__
+      cache_buffer_capacity_gb: 1
+      cache_load_backend_only: true
+      share_buffer_enable: false
+      cache_stream_number: 2
+      posix_io_engine: psync
+      posix_data_trans_concurrency: 4
+      posix_lookup_concurrency: 2
+      posix_open_concurrency: 2
+      posix_commit_concurrency: 1
+      timeout_ms: 30000
+enable_event_sync: true
+use_layerwise: false
+e007:
+  role: d
+  prefetch: __PREFETCH__
+  control_url: http://127.0.0.1:8300
