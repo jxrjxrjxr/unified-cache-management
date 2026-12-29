@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -39,6 +40,7 @@
 #include "data_strategy.h"
 #include "global_config.h"
 #include "logger/logger.h"
+#include "residency_probe.h"
 #include "status/status.h"
 #include "type/types.h"
 
@@ -52,6 +54,7 @@ class Buffer {
 
     CtrlStrategy ctrl_;
     DataStrategy data_;
+    ResidencyProbe probe_;
     size_t myRank_{kInvalid};
     size_t rankCount_{0};
     size_t slotsPerRank_{0};
@@ -179,7 +182,14 @@ public:
                         cfg.deviceId);
             }
         }
-        return data_.Setup(layout, dataOptions);
+        s = data_.Setup(layout, dataOptions);
+        if (s.Failure()) { return s; }
+        const auto* path = std::getenv("UCM_RESIDENCY_PATH");
+        if (path && *path &&
+            (rankCount_ != 1 || !probe_.Start(path, myRank_, layout.SlotCount(), shardsPerBlock_))) {
+            return Status::Error("Cannot start single-rank cache2 residency probe");
+        }
+        return s;
     }
 
     // Requires successful worker-side Setup; observers must not call Get.
@@ -415,6 +425,7 @@ private:
                     meta->reference.store(0, std::memory_order_release);
                     return false;
                 }
+                TraceExit(iNode, *meta, ResidencyReason::Overwrite);
                 meta->state.store(State::Loading, std::memory_order_release);
                 meta->accessed.store(1, std::memory_order_relaxed);
                 meta->reference.store(1, std::memory_order_release);
@@ -490,6 +501,7 @@ private:
                         meta->reference.store(0, std::memory_order_release);
                         continue;
                     }
+                    TraceExit(iNode, *meta, ResidencyReason::Replace);
                     Remove(layout, oldBucket, iNode);
                     if (!sameStripe) { oldLock->Unlock(); }
                 }
@@ -497,6 +509,7 @@ private:
                 meta->state.store(State::Loading, std::memory_order_relaxed);
                 MoveTo(layout, iBucket, iNode);
             } else {
+                TraceExit(iNode, *meta, ResidencyReason::Replace);
                 StoreKey(*meta, blockId, offset);
                 meta->state.store(State::Loading, std::memory_order_relaxed);
             }
@@ -563,7 +576,18 @@ private:
 
     void MarkReady(size_t slotIdx)
     {
-        ctrl_.Layout().SlotMetaArr()[slotIdx].state.store(State::Ready, std::memory_order_release);
+        auto& meta = ctrl_.Layout().SlotMetaArr()[slotIdx];
+        const bool entering = probe_.Enabled() &&
+                              meta.state.load(std::memory_order_relaxed) != State::Ready;
+        meta.state.store(State::Ready, std::memory_order_release);
+        if (entering) { probe_.Emit(slotIdx, meta.key, ResidencyReason::None); }
+    }
+
+    void TraceExit(size_t slotIdx, const SlotMeta& meta, ResidencyReason reason)
+    {
+        if (probe_.Enabled() && meta.state.load(std::memory_order_relaxed) == State::Ready) {
+            probe_.Emit(slotIdx, meta.key, reason);
+        }
     }
 
     void MarkFailed(size_t slotIdx)
