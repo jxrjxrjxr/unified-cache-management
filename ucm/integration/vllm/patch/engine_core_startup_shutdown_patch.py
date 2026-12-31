@@ -21,7 +21,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-"""Reap workers when EngineCore initialization fails on vLLM >= 0.24.
+"""Protect EngineCore shutdown during initialization on vLLM >= 0.24.
 
 ``EngineCore.__init__`` creates ``self.model_executor`` (which spawns worker
 processes) before initializing KV caches and the scheduler.  A KV connector
@@ -39,10 +39,57 @@ This patch closes the gap by shutting the executor down explicitly before the
 original exception propagates.
 """
 
+import signal
+import threading
+from types import FunctionType
+
 from ucm.integration.vllm.patch.utils import patch_or_inject, when_imported
 from ucm.logger import init_logger
 
 logger = init_logger(__name__)
+
+_ENGINE_HANDLER = (
+    "vllm.v1.engine.core.EngineCoreProc.run_engine_core.<locals>.signal_handler"
+)
+_GRAPH_HANDLER = "torch_npu.dynamo.npugraph_ex._signal_handler"
+
+
+def _handler_name(handler):
+    if isinstance(handler, FunctionType):
+        return f"{handler.__module__}.{handler.__qualname__}"
+    if isinstance(handler, signal.Handlers):
+        return handler.name
+    return type(handler).__name__
+
+
+def _restore_engine_signals(engine, saved):
+    config = getattr(engine, "vllm_config", None)
+    parallel = getattr(config, "parallel_config", None)
+    tp = getattr(parallel, "tensor_parallel_size", None)
+    executor = type(getattr(engine, "model_executor", None)).__name__
+
+    # In TP1 the worker loads npugraph_ex in the EngineCore process. Its handler
+    # ignores the signal after graph cleanup, bypassing EngineCore shutdown.
+    for signum, original in saved.items():
+        before = _handler_name(original)
+        after = _handler_name(signal.getsignal(signum))
+        restore = (
+            tp == 1
+            and executor == "UniProcExecutor"
+            and before == _ENGINE_HANDLER
+            and after == _GRAPH_HANDLER
+        )
+        if restore:
+            signal.signal(signum, original)
+        logger.info(
+            "EngineCore %s before=%s after=%s restored=%s tp=%s executor=%s",
+            signum.name,
+            before,
+            after,
+            restore,
+            tp,
+            executor,
+        )
 
 
 @when_imported("vllm.v1.engine.core")
@@ -55,6 +102,11 @@ def patch_engine_core_init(mod):
         return
 
     def wrapped_init(self, *args, **kwargs):
+        saved = {}
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                saved[signum] = signal.getsignal(signum)
+
         try:
             original(self, *args, **kwargs)
         except BaseException:
@@ -73,6 +125,9 @@ def patch_engine_core_init(mod):
                         "init failure."
                     )
             raise
+
+        if saved:
+            _restore_engine_signals(self, saved)
 
     patch_or_inject(engine_core_cls, "__init__", wrapped_init)
     logger.info("UCM patched EngineCore.__init__ for startup-failure worker shutdown")
